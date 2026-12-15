@@ -1,0 +1,6 @@
+# keep line endings right on Windows checkouts: bash scripts must stay LF, batch files CRLF
+*.sh   text eol=lf
+*.py   text eol=lf
+*.bat  text eol=crlf
+*.gif  binary
+*.png  binary

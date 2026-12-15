@@ -1,0 +1,9 @@
+# scan output (unpacked files, records, reports)
+work/
+reports/
+*.log
+# never commit keys / local settings
+config.json
+.mantis/
+__pycache__/
+*.pyc
