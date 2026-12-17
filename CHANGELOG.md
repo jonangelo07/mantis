@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.0
+- VirusTotal detail: Details tab now lists the engines that flagged a file with each engine's malware name, plus the detection breakdown and a link to the full VirusTotal report.
+- Popular threat label and Threat categories (from VirusTotal's threat classification) shown in a bar on the Detection tab and as header chips.
+
 ## 1.0.0
 First public release.
 - One-click check: hashes, Authenticode signature, VirusTotal lookup

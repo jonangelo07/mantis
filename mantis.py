@@ -21,7 +21,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 HOME = os.path.expanduser("~")
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_DIR = os.path.join(HOME, ".mantis")
@@ -567,11 +567,26 @@ def do_virustotal(job):
             d = json.load(r)["data"]["attributes"]
         st = d.get("last_analysis_stats", {})
         mal, sus = st.get("malicious", 0), st.get("suspicious", 0)
-        total = sum(v for k, v in st.items() if k in ("malicious", "suspicious", "undetected", "harmless"))
+        undet, harm = st.get("undetected", 0), st.get("harmless", 0)
+        total = mal + sus + undet + harm
         date = datetime.fromtimestamp(d.get("last_analysis_date", 0)).strftime("%Y-%m-%d") if d.get("last_analysis_date") else ""
+        # Popular threat classification (same info VirusTotal shows: suggested label + categories)
+        ptc = d.get("popular_threat_classification") or {}
+        label = (ptc.get("suggested_threat_label") or "").strip()
+        cats = [c.get("value") for c in (ptc.get("popular_threat_category") or []) if c.get("value")]
+        names = [{"count": n.get("count"), "value": n.get("value")}
+                 for n in (ptc.get("popular_threat_name") or []) if n.get("value")]
+        # Per-engine results for the engines that flagged the file (name + the verdict they gave)
+        results = d.get("last_analysis_results") or {}
+        engines = sorted(
+            [{"name": k, "result": v.get("result"), "category": v.get("category")}
+             for k, v in results.items() if v.get("category") in ("malicious", "suspicious") and v.get("result")],
+            key=lambda e: (e["name"] or "").lower())
         status = "bad" if mal else ("warn" if sus else "ok")
         step(job, "virustotal", status, f"{mal}/{total} engines flagged it" + (f" ({sus} suspicious)" if sus else "") +
-             (f" · last analysed {date}" if date else ""), malicious=mal, suspicious=sus, total=total)
+             (f" · last analysed {date}" if date else ""),
+             malicious=mal, suspicious=sus, undetected=undet, harmless=harm, total=total,
+             vt_label=label, vt_categories=cats, vt_names=names, vt_engines=engines, vt_date=date, vt_link=link)
     except urllib.error.HTTPError as e:
         if e.code == 404:
             step(job, "virustotal", "warn", "Not found on VirusTotal (never uploaded)", found=False)
@@ -1838,6 +1853,14 @@ details summary{cursor:pointer;color:var(--mut);font-size:12px}pre{white-space:p
 .eng:nth-child(odd){border-right:1px solid var(--bd)}
 .eng .n{font-weight:500}.eng .r{display:flex;gap:8px;align-items:flex-start}.eng .r .t{word-break:break-word}
 .eng.det .r{color:var(--bad);font-weight:600}.eng.cl .r{color:var(--tx)}.eng .hint{color:var(--mut);font-size:11.5px;font-weight:400;margin-top:2px}
+.tbar{display:flex;flex-wrap:wrap;gap:10px 28px;align-items:center;padding:12px 18px;border:1px solid var(--bd);border-radius:7px;background:var(--bg);margin:0 0 14px}
+.tbar .tb{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+.tbar .tl{font-weight:600;font-size:12px;color:var(--mut);text-transform:none}
+.tbar .tlab{color:var(--bad);font-weight:600}
+.tbar .tcat{display:inline-block;background:var(--chip);border-radius:12px;padding:2px 11px;font-size:12px;margin:0 2px 0 0}
+.vtdet{width:100%;border-collapse:collapse;margin-top:4px}
+.vtdet td{padding:6px 10px;border-bottom:1px solid var(--bd);vertical-align:top}
+.vtdet td.en{font-weight:500;width:40%}.vtdet td.rs{color:var(--bad);word-break:break-word}
 .ic{flex:none;width:18px;height:18px;margin-top:1px}
 .kv td:first-child{width:220px;color:var(--mut)}.kv td{border-bottom:1px solid var(--bd)}
 .sec{padding:4px 18px 10px}.sec h4{margin:14px 0 6px;font-size:13px}
@@ -2060,6 +2083,8 @@ function headHTML(j,exp){const c=counts(j),info=j.steps.info.data||{},sig=j.step
  const up=j.steps.unpack;if(!one&&up.data.method)chips.push(['unpacked: '+up.data.method.split(' (')[0].toLowerCase(),'']);
  if(!one&&j.files.length>1)chips.push([`${selFiles(j).length} of ${j.files.length} files scanned`,'']);
  if(!one&&j.big_mode)chips.push(['big file: original checked by Defender + hash lookups','']);
+ const vtd0=(j.steps.virustotal&&j.steps.virustotal.data)||{};
+ if(!one){if(vtd0.vt_label)chips.push(['threat: '+vtd0.vt_label,'bad']);(vtd0.vt_categories||[]).forEach(c=>chips.push([c,'bad']));}
  if(c.det)chips.push(['detected','bad']);
  const when=j.finished||j.created;
  const acts=exp?'':`<span class="sp"></span><button class="sm" onclick="copySummary()">Copy summary</button>
@@ -2072,7 +2097,13 @@ function headHTML(j,exp){const c=counts(j),info=j.steps.info.data||{},sig=j.step
 
 /* ---------- panes ---------- */
 function scopeSel(j){const s=selFiles(j);if(s.length<2)return '';return `<span class="sp"></span><span class="small muted" style="font-weight:400">Results for</span><select style="width:auto;max-width:420px;padding:4px 8px;font-size:12.5px" onchange="SCOPE=this.value;render(last)"><option value="all"${SCOPE==='all'?' selected':''}>All scanned files (${s.length})</option>${j.files.map((f,i)=>f.selected?`<option value="${i}"${SCOPE==String(i)?' selected':''}>${esc(f.rel)}</option>`:'').join('')}</select>`}
-function detectionPane(j,exp){return `<h3>Security vendors' analysis ${exp?'':scopeSel(j)}</h3>${engHTML(j,exp)}`}
+function vtThreatBar(j){const mainScope=SCOPE==='all'||(j.files[+SCOPE]||{}).main;if(!mainScope)return '';
+ const d=(j.steps.virustotal&&j.steps.virustotal.data)||{};if(!d.vt_label&&!((d.vt_categories||[]).length))return '';
+ const cats=(d.vt_categories||[]).map(c=>`<span class="tcat">${esc(c)}</span>`).join('')||'<span class="muted">—</span>';
+ return `<div class="tbar"><div class="tb"><span class="tl">Popular threat label</span>${d.vt_label?`<span class="tlab">${esc(d.vt_label)}</span>`:'<span class="muted">—</span>'}</div>`
+  +`<div class="tb"><span class="tl">Threat categories</span>${cats}</div>`
+  +`<div class="tb" style="margin-left:auto"><span class="muted small">via VirusTotal</span></div></div>`}
+function detectionPane(j,exp){return `<h3>Security vendors' analysis ${exp?'':scopeSel(j)}</h3>${vtThreatBar(j)}${engHTML(j,exp)}`}
 function kv(rows){return `<table class="kv">${rows.filter(r=>r[1]!==undefined&&r[1]!==null&&r[1]!=='').map(r=>`<tr><td>${esc(r[0])}</td><td class="${r[2]||''}">${r[3]?r[1]:esc(r[1])}</td></tr>`).join('')}</table>`}
 function detailsPane(j,exp){const one=SCOPE!=='all'?j.files[+SCOPE]:null,info=j.steps.info.data||{},sig=j.steps.signature.data||{},up=j.steps.unpack;
  let h='<div class="sec">';
@@ -2081,6 +2112,19 @@ function detailsPane(j,exp){const one=SCOPE!=='all'?j.files[+SCOPE]:null,info=j.
  h+=`<h4>Signature info</h4>`+kv([['Status',sig.Status?`${sig.Status}${sig.Message?' · '+sig.Message:''}`:j.steps.signature.summary],['Signer',sig.Signer],['Issuer',sig.Issuer],['Thumbprint',sig.Thumbprint,'mono'],['Certificate valid',sig.ValidFrom?`${sig.ValidFrom} to ${sig.ValidTo}`:'']])
  h+=`<h4>Unpacking</h4>`+kv([['Result',up.summary||LABEL[up.status]],['Method',up.data.method],['Unpacked to',up.data.out_win?esc(up.data.out_win)+(exp?'':' <button class="sm" onclick="openx(\'folder\')">Open</button>'):'','mono',1]])}
  const s=j.steps;h+=`<h4>Scan</h4>`+kv([['Started',j.created],['Finished',j.finished||'Not yet'],['Thor AV Multiscanner',s.thor.summary||LABEL[s.thor.status]],['ClamAV (local)',s.clamav.summary||LABEL[s.clamav.status]],['Microsoft Defender (local)',s.defender.summary||LABEL[s.defender.status]],['VirusTotal',s.virustotal.summary]])
+ const vt=s.virustotal.data||{};const vmain=!one||one.main;
+ if(vmain&&(vt.vt_label||(vt.vt_categories||[]).length||(vt.vt_engines||[]).length)){
+  h+=`<h4>VirusTotal detection</h4>`+kv([
+   ['Popular threat label',vt.vt_label||'\u2014'],
+   ['Threat categories',(vt.vt_categories||[]).join(', ')||'\u2014'],
+   ['Detections',((vt.malicious!=null?vt.malicious+' malicious':'')+(vt.suspicious?' \u00b7 '+vt.suspicious+' suspicious':'')+(vt.total?' of '+vt.total+' engines':''))||''],
+   ['Undetected / harmless',((vt.undetected||0)+(vt.harmless||0))+' engines'],
+   ['Last analysed',vt.vt_date]]);
+  const eng=vt.vt_engines||[];
+  if(eng.length)h+=`<div class="small muted" style="margin:8px 0 4px">Engines that flagged this file (${eng.length}):</div><table class="vtdet"><tbody>`+
+   eng.map(e=>`<tr><td class="en">${esc(e.name)}</td><td class="rs">${esc(e.result||'')}</td></tr>`).join('')+`</tbody></table>`;
+  if(vt.vt_link&&!exp)h+=`<div style="margin-top:8px"><a href="${esc(vt.vt_link)}" target="_blank"><button class="sm">Open full report on VirusTotal</button></a></div>`;
+ }
  h+=`<div class="small muted" style="margin-top:10px">Windows Defender lines inside Thor such as "nUFS", "Packer", "Scanning archive member" and "#fp..." are scan notes, not detections, and are not counted.</div></div>`;return h}
 function filesPane(j,exp){const fs=j.files.map((f,i)=>[f,i]).filter(x=>x[0].selected);
  if(!fs.length)return `<div class="sec muted" style="padding:16px 18px">No files scanned yet.</div>`;
