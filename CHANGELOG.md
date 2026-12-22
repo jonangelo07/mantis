@@ -1,7 +1,7 @@
 # Changelog
 
 ## 1.2.1
-- Fixed: after the first scan, Browse... could open the file window behind the browser (or not seem to open at all), so MANTIS had to be restarted. The window now comes to the front, shows as "MANTIS - choose a file" on the taskbar, and only one can be open at a time.
+- Browse...: only one file window can be open at a time. A second click no longer stacks hidden windows; it shows a hint to check the taskbar instead.
 
 ## 1.2.0
 - New MANTIS logo in the header, the browser tab icon and exported reports (light and dark versions).
