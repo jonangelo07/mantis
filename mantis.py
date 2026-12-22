@@ -21,7 +21,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 HOME = os.path.expanduser("~")
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_DIR = os.path.join(HOME, ".mantis")
@@ -1138,6 +1138,7 @@ def thor_job_config(job, big):
     return path
 
 
+BROWSE_LOCK = threading.Lock()
 _DOCKER = {"t": 0, "ok": None, "detail": ""}
 DOCKER_MSG = "Docker is not running. Open Docker Desktop, wait for 'Engine running', then click 'Re-run Thor engines'."
 
@@ -1646,12 +1647,26 @@ class H(BaseHTTPRequestHandler):
         b = self.body()
         try:
             if u.path == "/api/browse":
-                script = ("Add-Type -AssemblyName System.Windows.Forms; $f=New-Object System.Windows.Forms.Form -Property @{TopMost=$true};"
-                          "$d=New-Object System.Windows.Forms.OpenFileDialog; $d.Title='Choose a file to check';"
-                          "$d.InitialDirectory=[Environment]::GetFolderPath('UserProfile')+'\\Downloads';"
-                          "if($d.ShowDialog($f) -eq 'OK'){ $d.FileName }")
-                r = subprocess.run([CFG["powershell"], "-NoProfile", "-STA", "-Command", script], capture_output=True, timeout=600)
-                return self.send(200, {"path": r.stdout.decode("utf-8", "replace").strip()})
+                # Only one file window at a time. Windows often opens it BEHIND the browser after the first use
+                # (focus-stealing protection), so it is pulled to the front and also shown on the taskbar.
+                if not BROWSE_LOCK.acquire(blocking=False):
+                    return self.send(200, {"busy": True})
+                try:
+                    script = ("Add-Type -AssemblyName System.Windows.Forms;"
+                              "Add-Type -Name W -Namespace M -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr h);';"
+                              "$f=New-Object System.Windows.Forms.Form -Property @{TopMost=$true;ShowInTaskbar=$true;Text='MANTIS - choose a file';"
+                              "StartPosition='CenterScreen';Width=1;Height=1;Opacity=0};"
+                              "$f.Show();(New-Object -ComObject WScript.Shell).SendKeys('%');[M.W]::SetForegroundWindow($f.Handle)|Out-Null;$f.Activate();"
+                              "$d=New-Object System.Windows.Forms.OpenFileDialog; $d.Title='Choose a file to check';"
+                              "$d.InitialDirectory=[Environment]::GetFolderPath('UserProfile')+'\\Downloads';"
+                              "$r=$d.ShowDialog($f); $f.Close(); if($r -eq 'OK'){ $d.FileName }")
+                    enc = __import__("base64").b64encode(script.encode("utf-16-le")).decode()   # avoids quote mangling between WSL and Windows
+                    r = subprocess.run([CFG["powershell"], "-NoProfile", "-STA", "-EncodedCommand", enc], capture_output=True, timeout=600)
+                    return self.send(200, {"path": r.stdout.decode("utf-8", "replace").strip().splitlines()[-1] if r.stdout.strip() else ""})
+                except subprocess.TimeoutExpired:
+                    return self.send(200, {"path": ""})
+                finally:
+                    BROWSE_LOCK.release()
             if u.path == "/api/start":
                 path = to_linux(b.get("path", ""))
                 if not path or not os.path.isfile(path):
@@ -1930,7 +1945,7 @@ details summary{cursor:pointer;color:var(--mut);font-size:12px}pre{white-space:p
 .xh{font-weight:700;font-size:15px;margin:18px 0 8px}
 </style></head><body>
 <header><span class="brand"><img class="logo lg-d" src="/static/logo-white.png" alt=""><img class="logo lg-l" src="/static/logo-dark.png" alt="">MANTIS<small>Multi-engine file checks</small></span><span id="dockerpill" class="dpill hidden" onclick="toggle('setup');loadHealth()"></span><span class="sp"></span>
-<span class="small muted" style="margin-right:4px">v1.2.0</span><button class="sm" id="themebtn" onclick="toggleTheme()"></button>
+<span class="small muted" style="margin-right:4px">v1.2.1</span><button class="sm" id="themebtn" onclick="toggleTheme()"></button>
 <button class="sm" onclick="toggle('setup')">Setup check</button><button class="sm" onclick="toggle('settings')">Settings</button><button class="sm" onclick="showHome()">New scan</button></header>
 <main>
 <div id="dockwarn" class="dwarn hidden"><b>Docker is not running.</b> Thor's engines (AVG, McAfee, Sophos and more) can't scan until it is. Open Docker Desktop and wait for <b>Engine running</b>. This message goes away by itself.</div>
@@ -1952,7 +1967,7 @@ details summary{cursor:pointer;color:var(--mut);font-size:12px}pre{white-space:p
 
 <div id="home">
 <div class="card"><h2>Choose the file</h2>
-<div class="row"><input type="text" id="path" placeholder="C:\Users\you\Downloads\setup.exe  (paste a path, or click Browse)"><button onclick="browse()">Browse...</button></div>
+<div class="row"><input type="text" id="path" placeholder="C:\Users\you\Downloads\setup.exe  (paste a path, or click Browse)"><button id="browsebtn" onclick="browse()">Browse...</button></div><div id="browsemsg" class="small muted"></div>
 <div class="opts small" style="margin-top:12px">
 <label><input type="checkbox" id="o_unpack" checked> Unpack installer</label>
 <label><input type="checkbox" id="o_thor" checked> Thor</label>
@@ -2022,7 +2037,8 @@ async function saveSettings(what){const b={thor_dir:$('thordir').value,thor_seco
 async function clearKey(k){await api('/api/settings',{clear:[k]});loadSettings();toast('Removed')}
 async function testKeys(){$('keytest').textContent='Testing...';const r=await api('/api/testkeys',{});$('keytest').textContent=Object.keys(r).length?Object.entries(r).map(([k,v])=>({vt:'VirusTotal',intelix:'Intelix',s1:'SentinelOne'}[k])+': '+v).join(' · '):'No keys saved'}
 /* home */
-async function browse(){const r=await api('/api/browse',{});if(r.path)$('path').value=r.path}
+async function browse(){const b=$('browsebtn'),m=$('browsemsg');if(b.disabled)return;b.disabled=true;b.textContent='Window open...';m.textContent='A file window opened. If you can\'t see it, look for "MANTIS - choose a file" on the taskbar (it can open behind the browser).';
+ try{const r=await api('/api/browse',{});if(r.busy){m.textContent='A file window is already open: look for "MANTIS - choose a file" on the taskbar.';return}if(r.path)$('path').value=r.path;m.textContent=''}catch(e){m.textContent=e.message}finally{b.disabled=false;b.textContent='Browse...'}}
 async function start(){$('starterr').textContent='';$('startbtn').disabled=true;
 try{const o={unpack:$('o_unpack').checked,thor:$('o_thor').checked,clamav:$('o_clamav').checked,defender:$('o_defender').checked,full_big:$('o_bigfull').checked};
 const r=await api('/api/start',{path:$('path').value,opts:o});openJob(r.id)}catch(e){$('starterr').textContent=e.message}finally{$('startbtn').disabled=false}}
