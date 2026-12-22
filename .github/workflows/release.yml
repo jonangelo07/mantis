@@ -1,0 +1,52 @@
+name: release
+
+# Publishes a GitHub Release automatically when mantis.py has a __version__
+# that hasn't been released yet. Bump __version__, add a CHANGELOG section, push to main, done.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check
+        run: python3 -m py_compile mantis.py
+      - name: Read version
+        id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=$(python3 -c "import re;print(re.search(r'__version__ = \"([^\"]+)\"', open('mantis.py').read()).group(1))")
+          echo "v=$v" >> "$GITHUB_OUTPUT"
+          echo "tag=v$v" >> "$GITHUB_OUTPUT"
+          if gh release view "v$v" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"; echo "v$v is already released"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"; echo "releasing v$v"
+          fi
+      - name: Build zip and notes
+        if: steps.ver.outputs.exists == 'false'
+        run: |
+          v=${{ steps.ver.outputs.v }}
+          git archive --prefix="MANTIS-v$v/" -o "MANTIS-v$v.zip" HEAD
+          sha256sum "MANTIS-v$v.zip" > "MANTIS-v$v.zip.sha256"
+          awk -v h="## $v" '$0==h{f=1;next} /^## /{f=0} f' CHANGELOG.md > notes.md
+          printf '\n## Download\n\n**MANTIS-v%s.zip** below. Unzip it, open Docker Desktop, run `Install_MANTIS_Tools.bat` once, then `Start_MANTIS.bat`. See the [README](https://github.com/%s#install).\n' "$v" "${{ github.repository }}" >> notes.md
+      - name: Publish release
+        if: steps.ver.outputs.exists == 'false'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: MANTIS ${{ steps.ver.outputs.tag }}
+          make_latest: true
+          body_path: notes.md
+          files: |
+            MANTIS-v${{ steps.ver.outputs.v }}.zip
+            MANTIS-v${{ steps.ver.outputs.v }}.zip.sha256
