@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.2
+- Fixed: after a scan, Browse... (and other Windows tools) could stop working until MANTIS was restarted. Windows can pull the folder MANTIS was started in out from under WSL during a scan; MANTIS now notices and moves to a valid folder before starting any Windows tool.
+- If Browse ever fails, the reason is now shown under the path box instead of the button just flickering.
+
 ## 1.2.1
 - Browse...: only one file window can be open at a time. A second click no longer stacks hidden windows; it shows a hint to check the taskbar instead.
 

@@ -21,7 +21,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-__version__ = "1.2.1"
+__version__ = "1.2.2"
 HOME = os.path.expanduser("~")
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_DIR = os.path.join(HOME, ".mantis")
@@ -353,6 +353,7 @@ class Ticker:
 
 
 def run(job, cmd, timeout=600, cwd=None, env=None):
+    ensure_cwd()
     """Run a command, register it for cancel, return (rc, stdout+stderr)."""
     p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                          start_new_session=True)
@@ -1139,6 +1140,20 @@ def thor_job_config(job, big):
 
 
 BROWSE_LOCK = threading.Lock()
+
+
+def ensure_cwd():
+    """Windows can pull the folder MANTIS was started in out from under WSL during a scan (getcwd then fails),
+    and every Windows tool started afterwards (Browse, Defender, PowerShell) fails at once. Move somewhere valid."""
+    try:
+        os.getcwd()
+    except OSError:
+        for d in (os.path.dirname(os.path.abspath(__file__)), "/mnt/c", os.path.expanduser("~"), "/"):
+            try:
+                os.chdir(d)
+                return
+            except OSError:
+                continue
 _DOCKER = {"t": 0, "ok": None, "detail": ""}
 DOCKER_MSG = "Docker is not running. Open Docker Desktop, wait for 'Engine running', then click 'Re-run Thor engines'."
 
@@ -1596,6 +1611,7 @@ class H(BaseHTTPRequestHandler):
             return {}
 
     def do_GET(self):
+        ensure_cwd()
         u = urlparse(self.path)
         q = parse_qs(u.query)
         if u.path == "/":
@@ -1643,6 +1659,7 @@ class H(BaseHTTPRequestHandler):
         self.send(404, {"error": "not found"})
 
     def do_POST(self):
+        ensure_cwd()
         u = urlparse(self.path)
         b = self.body()
         try:
@@ -1655,8 +1672,14 @@ class H(BaseHTTPRequestHandler):
                               "$d=New-Object System.Windows.Forms.OpenFileDialog; $d.Title='Choose a file to check';"
                               "$d.InitialDirectory=[Environment]::GetFolderPath('UserProfile')+'\\Downloads';"
                               "if($d.ShowDialog($f) -eq 'OK'){ $d.FileName }")
+                    t0 = time.time()
                     r = subprocess.run([CFG["powershell"], "-NoProfile", "-STA", "-Command", script], capture_output=True, timeout=600)
-                    return self.send(200, {"path": r.stdout.decode("utf-8", "replace").strip().splitlines()[-1] if r.stdout.strip() else ""})
+                    out = r.stdout.decode("utf-8", "replace").strip()
+                    if not out and (r.returncode != 0 or time.time() - t0 < 3):
+                        err = (r.stderr.decode("utf-8", "replace").strip() or "no error text")[-500:]
+                        print(f"[browse] rc={r.returncode} after {time.time() - t0:.1f}s: {err}", flush=True)
+                        return self.send(200, {"path": "", "diag": f"rc={r.returncode} after {time.time() - t0:.1f}s: {err}"})
+                    return self.send(200, {"path": out.splitlines()[-1] if out else ""})
                 except subprocess.TimeoutExpired:
                     return self.send(200, {"path": ""})
                 finally:
@@ -1939,7 +1962,7 @@ details summary{cursor:pointer;color:var(--mut);font-size:12px}pre{white-space:p
 .xh{font-weight:700;font-size:15px;margin:18px 0 8px}
 </style></head><body>
 <header><span class="brand"><img class="logo lg-d" src="/static/logo-white.png" alt=""><img class="logo lg-l" src="/static/logo-dark.png" alt="">MANTIS<small>Multi-engine file checks</small></span><span id="dockerpill" class="dpill hidden" onclick="toggle('setup');loadHealth()"></span><span class="sp"></span>
-<span class="small muted" style="margin-right:4px">v1.2.1</span><button class="sm" id="themebtn" onclick="toggleTheme()"></button>
+<span class="small muted" style="margin-right:4px">v1.2.2</span><button class="sm" id="themebtn" onclick="toggleTheme()"></button>
 <button class="sm" onclick="toggle('setup')">Setup check</button><button class="sm" onclick="toggle('settings')">Settings</button><button class="sm" onclick="showHome()">New scan</button></header>
 <main>
 <div id="dockwarn" class="dwarn hidden"><b>Docker is not running.</b> Thor's engines (AVG, McAfee, Sophos and more) can't scan until it is. Open Docker Desktop and wait for <b>Engine running</b>. This message goes away by itself.</div>
@@ -2032,7 +2055,7 @@ async function clearKey(k){await api('/api/settings',{clear:[k]});loadSettings()
 async function testKeys(){$('keytest').textContent='Testing...';const r=await api('/api/testkeys',{});$('keytest').textContent=Object.keys(r).length?Object.entries(r).map(([k,v])=>({vt:'VirusTotal',intelix:'Intelix',s1:'SentinelOne'}[k])+': '+v).join(' · '):'No keys saved'}
 /* home */
 async function browse(){const b=$('browsebtn'),m=$('browsemsg');if(b.disabled)return;b.disabled=true;b.textContent='Window open...';m.textContent='A file window opened. If you can\'t see it, it may be behind the browser: check the taskbar.';
- try{const r=await api('/api/browse',{});if(r.busy){m.textContent='A file window is already open (it may be behind the browser): check the taskbar.';return}if(r.path)$('path').value=r.path;m.textContent=''}catch(e){m.textContent=e.message}finally{b.disabled=false;b.textContent='Browse...'}}
+ try{const r=await api('/api/browse',{});if(r.busy){m.textContent='A file window is already open (it may be behind the browser): check the taskbar.';return}if(r.diag){m.textContent='Browse failed: '+r.diag;return}if(r.path)$('path').value=r.path;m.textContent=''}catch(e){m.textContent=e.message}finally{b.disabled=false;b.textContent='Browse...'}}
 async function start(){$('starterr').textContent='';$('startbtn').disabled=true;
 try{const o={unpack:$('o_unpack').checked,thor:$('o_thor').checked,clamav:$('o_clamav').checked,defender:$('o_defender').checked,full_big:$('o_bigfull').checked};
 const r=await api('/api/start',{path:$('path').value,opts:o});openJob(r.id)}catch(e){$('starterr').textContent=e.message}finally{$('startbtn').disabled=false}}
