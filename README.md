@@ -1,4 +1,11 @@
-# MANTIS
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-white.png">
+    <img src="docs/logo-dark.png" width="120" alt="MANTIS logo">
+  </picture>
+</p>
+
+<h1 align="center">MANTIS</h1>
 
 **Multi-engine Analysis aNd Threat Inspection System**: one click to check an installer (or any file) with 10+ antivirus engines, unpack it, verify its signature and get a VirusTotal-style report you can export as a PDF or PNG.
 
@@ -75,6 +82,8 @@ flowchart LR
 5. Click **Setup check**: everything should be green (grey items are optional).
 
 ## Use
+
+> Open **Docker Desktop** before you scan. The header shows **Docker running** or **Docker not running**, and MANTIS warns you before starting a scan without it (Thor's engines need Docker). If you forgot, start Docker and click **Re-run Thor engines** on the results page.
 
 1. Click **Browse...** (or paste a path), then **Start check**.
 2. Review the list of files to scan and click **Start scans**.

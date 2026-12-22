@@ -21,7 +21,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 HOME = os.path.expanduser("~")
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_DIR = os.path.join(HOME, ".mantis")
@@ -1138,17 +1138,49 @@ def thor_job_config(job, big):
     return path
 
 
+_DOCKER = {"t": 0, "ok": None, "detail": ""}
+DOCKER_MSG = "Docker is not running. Open Docker Desktop, wait for 'Engine running', then click 'Re-run Thor engines'."
+
+
+def docker_status(max_age=10):
+    """Is the Docker engine reachable? Cached for max_age seconds (0 = check now)."""
+    if _DOCKER["ok"] is not None and time.time() - _DOCKER["t"] < max_age:
+        return _DOCKER["ok"], _DOCKER["detail"]
+    try:
+        r = subprocess.run(["docker", "info", "--format", "{{.ServerVersion}}"], capture_output=True, text=True, timeout=15)
+        ok = r.returncode == 0 and bool(r.stdout.strip())
+        det = f"Docker {r.stdout.strip()}" if ok else (r.stderr.strip()[:200] or "Not reachable")
+    except FileNotFoundError:
+        ok, det = False, "docker command not found"
+    except Exception as e:
+        ok, det = False, str(e)[:200]
+    _DOCKER.update(t=time.time(), ok=ok, detail=det)
+    return ok, det
+
+
 def do_thor(job, sel):
     td = CFG["thor_dir"]
     if not os.path.isfile(os.path.join(td, "thor.py")):
         return step(job, "thor", "error", f"thor.py not found in {td}")
     n = len(sel)
+    if not docker_status(0)[0]:
+        with LOCK:
+            for f in sel:
+                f["thor"] = {"status": "error", "error": "Docker not running"}
+        persist(job)
+        return step(job, "thor", "error", DOCKER_MSG)
     step(job, "thor", "running", f"0/{n} files scanned", done=0, total=n)
     totals = {"det": 0, "notes": 0, "errors": 0}
     t0 = time.time()
     for i, f in enumerate(sel):
         if cancelled(job):
             break
+        if i and not docker_status(5)[0]:
+            with LOCK:
+                for g in sel[i:]:
+                    g["thor"] = {"status": "error", "error": "Docker not running"}
+            persist(job)
+            return step(job, "thor", "error", f"Docker stopped during the scan after {i}/{n} files. " + DOCKER_MSG)
         with LOCK:
             f["thor"] = {"status": "running", "started": now()}
         persist(job)
@@ -1476,14 +1508,7 @@ def health():
             ps_ok = False
     add("Windows tools from Ubuntu (PowerShell)", ps_ok, "OK" if ps_ok else "Cannot run powershell.exe",
         "WSL interop must be on. Make sure MANTIS is started from Ubuntu (WSL), not a Linux VM.")
-    try:
-        r = subprocess.run(["docker", "info", "--format", "{{.ServerVersion}}"], capture_output=True, text=True, timeout=20)
-        d_ok = r.returncode == 0
-        d_det = f"Docker {r.stdout.strip()}" if d_ok else (r.stderr.strip()[:200] or "Not reachable")
-    except FileNotFoundError:
-        d_ok, d_det = False, "docker command not found"
-    except Exception as e:
-        d_ok, d_det = False, str(e)
+    d_ok, d_det = docker_status(0)
     add("Docker (needed by Thor)", d_ok, d_det, "Open Docker Desktop and wait until it says 'Engine running'.")
     t_ok = os.path.isfile(os.path.join(CFG["thor_dir"], "thor.py"))
     add("Thor AV Multiscanner", t_ok, (f"{len(selected_engines())} engine(s) selected · " + ("all at once" if CFG.get("thor_parallel", True) else "one at a time"))
@@ -1600,12 +1625,16 @@ class H(BaseHTTPRequestHandler):
                                    "parallel": CFG.get("thor_parallel", True), "big_mb": CFG["big_file_mb"]})
         if u.path == "/api/tasks":
             return self.send(200, TASKS)
+        if u.path == "/api/docker":
+            ok, det = docker_status(8)
+            return self.send(200, {"ok": ok, "detail": det})
         if u.path.startswith("/static/"):
             fn = os.path.basename(u.path)
             fp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", fn)
             if os.path.isfile(fp):
+                ctype = {".png": "image/png", ".ico": "image/x-icon", ".js": "application/javascript"}.get(os.path.splitext(fn)[1].lower(), "application/octet-stream")
                 with open(fp, "rb") as f:
-                    return self.send(200, f.read(), "application/javascript")
+                    return self.send(200, f.read(), ctype)
             return self.send(404, "missing", "text/plain")
         if u.path == "/api/summary":
             job = JOBS.get(q.get("id", [""])[0])
@@ -1794,6 +1823,30 @@ class H(BaseHTTPRequestHandler):
                     persist(job)
                 threading.Thread(target=rr, daemon=True).start()
                 return self.send(200, {"ok": True})
+            if u.path == "/api/rerunthor":
+                job = JOBS[b["id"]]
+                if job["status"] in ("running", "waiting"):
+                    return self.send(400, {"error": "This check is still running"})
+                if not docker_status(0)[0]:
+                    return self.send(400, {"error": "Docker is still not running. Open Docker Desktop and wait for 'Engine running'."})
+                sel = [f for f in job["files"] if f.get("selected") and os.path.exists(f["path"])]
+                if not sel:
+                    return self.send(400, {"error": "The files are gone (unpacked folder deleted?): start a new check"})
+                with LOCK:
+                    job["steps"]["thor"].update(status="pending", summary="", log=[])
+                    for f in sel:
+                        f["thor"] = {"status": "pending"}
+                    job["status"] = "running"; job["cancel"] = False
+                def rt():
+                    try:
+                        do_thor(job, sel)
+                    except Exception:
+                        step(job, "thor", "error", "Unexpected error (see log)", log=traceback.format_exc())
+                    with LOCK:
+                        job["status"] = "done"; job["finished"] = now()
+                    persist(job)
+                threading.Thread(target=rt, daemon=True).start()
+                return self.send(200, {"ok": True})
             if u.path == "/api/clearvault":
                 return self.send(200, {"removed": clear_vault_copies()})
             self.send(404, {"error": "not found"})
@@ -1805,7 +1858,7 @@ class H(BaseHTTPRequestHandler):
 
 
 PAGE = r"""<!DOCTYPE html><html data-theme="dark"><head><meta charset="utf-8"><title>MANTIS</title>
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" type="image/png" href="/static/favicon.png">
 <script>try{const t=localStorage.getItem('mantis-theme')||(matchMedia('(prefers-color-scheme: light)').matches?'light':'dark');document.documentElement.dataset.theme=t}catch(e){}</script>
 <style>
 :root,[data-theme=light]{--bg:#f4f5f8;--card:#fff;--bd:#e1e4ea;--tx:#1d2030;--mut:#6b7185;--ok:#1b8a5a;--okbg:#e7f5ee;--bad:#d12c22;--badbg:#fdecea;--warn:#a86400;--warnbg:#fff3df;--acc:#3a5ccc;--chip:#eceff5;--hover:#f1f3f7;--btn:#fff;--pri:#1d2030;--pritx:#fff;--sh:0 1px 2px rgba(0,0,0,.04)}
@@ -1813,7 +1866,10 @@ PAGE = r"""<!DOCTYPE html><html data-theme="dark"><head><meta charset="utf-8"><t
 *{box-sizing:border-box}body{margin:0;font-family:"Segoe UI",Roboto,Arial,sans-serif;color:var(--tx);background:var(--bg);font-size:14px}
 a{color:var(--acc)}
 header{background:var(--card);border-bottom:1px solid var(--bd);padding:10px 24px;display:flex;align-items:center;gap:14px;position:sticky;top:0;z-index:5}
-.brand{font-weight:800;letter-spacing:3px;font-size:18px}.brand small{font-weight:400;letter-spacing:0;color:var(--mut);font-size:12px;margin-left:10px}
+.brand{font-weight:800;letter-spacing:3px;font-size:18px;display:inline-flex;align-items:center}.logo{height:24px;width:auto;margin-right:10px}
+[data-theme=dark] .lg-l,[data-theme=light] .lg-d{display:none}
+.dpill{font-size:12px;padding:3px 10px;border-radius:12px;cursor:pointer;white-space:nowrap}.dpill.ok{background:var(--okbg);color:var(--ok)}.dpill.bad{background:var(--badbg);color:var(--bad)}
+.dwarn{background:var(--warnbg);color:var(--warn);border:1px solid var(--warn);border-radius:8px;padding:10px 14px;margin-bottom:14px}.brand small{font-weight:400;letter-spacing:0;color:var(--mut);font-size:12px;margin-left:10px}
 .sp{flex:1}
 main{max-width:1220px;margin:18px auto;padding:0 18px}
 .card{background:var(--card);border:1px solid var(--bd);border-radius:6px;padding:16px 18px;margin-bottom:14px;box-shadow:var(--sh)}
@@ -1873,10 +1929,11 @@ details summary{cursor:pointer;color:var(--mut);font-size:12px}pre{white-space:p
 #exportView .tabs{display:none}
 .xh{font-weight:700;font-size:15px;margin:18px 0 8px}
 </style></head><body>
-<header><span class="brand">MANTIS<small>Multi-engine file checks</small></span><span class="sp"></span>
-<span class="small muted" style="margin-right:4px">v1.0.0</span><button class="sm" id="themebtn" onclick="toggleTheme()"></button>
+<header><span class="brand"><img class="logo lg-d" src="/static/logo-white.png" alt=""><img class="logo lg-l" src="/static/logo-dark.png" alt="">MANTIS<small>Multi-engine file checks</small></span><span id="dockerpill" class="dpill hidden" onclick="toggle('setup');loadHealth()"></span><span class="sp"></span>
+<span class="small muted" style="margin-right:4px">v1.2.0</span><button class="sm" id="themebtn" onclick="toggleTheme()"></button>
 <button class="sm" onclick="toggle('setup')">Setup check</button><button class="sm" onclick="toggle('settings')">Settings</button><button class="sm" onclick="showHome()">New scan</button></header>
 <main>
+<div id="dockwarn" class="dwarn hidden"><b>Docker is not running.</b> Thor's engines (AVG, McAfee, Sophos and more) can't scan until it is. Open Docker Desktop and wait for <b>Engine running</b>. This message goes away by itself.</div>
 <div id="setup" class="card hidden"><h2>Setup check</h2><div id="healthbox" class="muted">Checking...</div>
 <div class="row wrap" style="margin-top:10px"><button class="sm" onclick="upd('thor')">Update Thor engines</button><button class="sm" onclick="upd('cleanup')">Clean up leftover containers</button><button class="sm" onclick="upd('clamav')">Update ClamAV</button><button class="sm" onclick="upd('defender')">Update Defender</button><button class="sm" onclick="clearVault()">Remove MANTIS copies from Thor vault</button><button class="sm" onclick="loadHealth()">Re-check</button></div>
 <div id="tasks" class="small" style="margin-top:8px"></div></div>
@@ -2002,7 +2059,7 @@ function engRows(j){
   else if(running||(pend&&['running','pending'].includes(thorStep)&&j.phase!=='done'))rows.push({n:label,s:running?'run':'wait',t:running?'Scanning':'Waiting'});
   else if(clean){const u=[...new Set(notes.map(x=>/^#fp/.test(x)?'false-positive tag':/^Empty file/.test(x)?'empty file':/Limits/.test(x)?'size limit':/archive member/.test(x)?'archive member':/^Packer/.test(x)?'packer':'file-type note'))];
    rows.push({n:label,s:'cl',t:'Undetected',h:notes.length?`Scan notes on ${notes.length} file(s), not detections (${u.join(', ')})`+(nores?` · no result for ${nores} file(s)`:''):(nores?`No result for ${nores} file(s)`:'')})}
-  else rows.push({n:label,s:'none',t:pend&&thorStep==='error'?'Thor error':'Unable to process',h:''});
+  else rows.push({n:label,s:'none',t:pend&&thorStep==='error'?(/Docker/.test(st.thor.summary||'')?'Docker not running':'Thor error'):'Unable to process',h:''});
  });
  // local ClamAV
  const local=(key,label,perKey)=>{const s=st[key];if(s.status==='skipped'&&s.summary==='Turned off')return;
@@ -2090,7 +2147,8 @@ function headHTML(j,exp){const c=counts(j),info=j.steps.info.data||{},sig=j.step
  const acts=exp?'':`<span class="sp"></span><button class="sm" onclick="copySummary()">Copy summary</button>
  <span class="menu"><button class="sm" onclick="this.nextElementSibling.classList.toggle('hidden');event.stopPropagation()">Export \u25BE</button><span class="dd hidden"><button onclick="exportAs('pdf')">PDF: summary (recommended)</button><button onclick="exportAs('png')">PNG: summary</button><button onclick="exportAs('pdf',true)">PDF: full, every file listed</button><button onclick="openx('reports')">Open reports folder</button></span></span>
  ${['running','waiting'].includes(j.status)?'<button class="sm" onclick="cancelJob()">Cancel</button>':''}
- ${['done','cancelled','interrupted'].includes(j.status)&&['clamav','defender'].some(k=>['error','skipped'].includes(j.steps[k].status)&&j.steps[k].summary!=='Turned off')?'<button class="sm" onclick="rerunLocal()">Re-run ClamAV + Defender</button>':''}`;
+ ${['done','cancelled','interrupted'].includes(j.status)&&['clamav','defender'].some(k=>['error','skipped'].includes(j.steps[k].status)&&j.steps[k].summary!=='Turned off')?'<button class="sm" onclick="rerunLocal()">Re-run ClamAV + Defender</button>':''}
+ ${['done','cancelled','interrupted'].includes(j.status)&&j.steps.thor&&j.steps.thor.status==='error'?'<button class="sm" onclick="rerunThor()">Re-run Thor engines</button>':''}`;
  return `<div class="vt"><div class="ban ${cls}">${icon}<span>${esc(text)}${sub?`<span class="sub">· ${esc(sub)}</span>`:''}</span>${acts}</div>
  <div class="body"><div class="left"><div class="hash">${esc(sha)}</div><div class="fname">${esc(name)}</div><div class="chips">${chips.map(([t,k])=>`<span class="${k}">${esc(t)}</span>`).join('')}</div></div>
  <div class="meta"><div><div class="k">Size</div><div class="v">${size!==undefined?hs(size):''}</div></div><div><div class="k">${j.finished?'Scan date':'Started'}</div><div class="v">${esc(when)}</div></div><div style="border-left:none;padding-right:0"><div class="badge">${esc(ext.toUpperCase().slice(0,4))}</div></div></div></div></div>`}
@@ -2160,11 +2218,14 @@ $('seltable').innerHTML=j.files.map((f,i)=>`<tr><td><input type="checkbox" ${sel
 function updCount(j){const n=selState.filter(x=>x).length,spf=(j&&j.spf)||90;$('selcount').textContent=`${n} selected · Thor takes about ${Math.max(1,Math.round(n*spf/60))} min`}
 function selAll(v){selState=selState.map(()=>v);$('seltable').dataset.job='';renderSel(last)}
 function selExt(){selState=last.files.map(f=>['exe','msi'].includes(f.ext));$('seltable').dataset.job='';renderSel(last)}
-async function startScans(){$('selerr').textContent='';if(!selState.some(x=>x)&&!(last.files[0]&&last.files[0].size>(last.big_mb||650)*1048576)){$('selerr').textContent='Select at least one file';return}try{await api('/api/select',{id:JOB,selected:selState.map((v,i)=>v?i:-1).filter(i=>i>=0)});selState=[];refresh(true)}catch(e){$('selerr').textContent=e.message}}
+async function startScans(){$('selerr').textContent='';if(DOCKER_OK===false&&!confirm("Docker is not running, so Thor's engines (AVG, McAfee, Sophos and more) will not scan.\n\nOpen Docker Desktop first, or press OK to start without them."))return;if(!selState.some(x=>x)&&!(last.files[0]&&last.files[0].size>(last.big_mb||650)*1048576)){$('selerr').textContent='Select at least one file';return}try{await api('/api/select',{id:JOB,selected:selState.map((v,i)=>v?i:-1).filter(i=>i>=0)});selState=[];refresh(true)}catch(e){$('selerr').textContent=e.message}}
 /* actions */
 async function thorui(i){const w=window.open('about:blank','_blank');try{const r=await api('/api/thorui',{id:JOB,idx:i});if(r.url)w.location=r.url;else{w.close();alert(r.error)}}catch(e){w.close();alert(e.message)}}
 async function openx(what,idx){await api('/api/open',{id:JOB,what,idx})}
 async function manual(key,result){document.activeElement&&document.activeElement.blur();await api('/api/manual',{id:JOB,key,result,note:NOTES[key]||''});clearInterval(timer);timer=setInterval(refresh,2000);refresh(true)}
+async function rerunThor(){try{await api('/api/rerunthor',{id:JOB});toast('Re-running Thor engines...');clearInterval(timer);timer=setInterval(refresh,2000);refresh(true)}catch(e){alert(e.message)}}
+let DOCKER_OK=null;
+async function pollDocker(){try{const d=await api('/api/docker');DOCKER_OK=d.ok;const p=$('dockerpill');p.classList.remove('hidden','ok','bad');p.classList.add(d.ok?'ok':'bad');p.textContent=d.ok?'Docker running':'Docker not running';p.title=d.ok?d.detail:"Open Docker Desktop and wait for 'Engine running'. Thor's engines need it.";$('dockwarn').classList.toggle('hidden',!!d.ok)}catch(e){}setTimeout(pollDocker,DOCKER_OK?30000:8000)}
 async function rerunLocal(){try{await api('/api/rerun',{id:JOB});toast('Re-running ClamAV and Defender...');clearInterval(timer);timer=setInterval(refresh,2000);refresh(true)}catch(e){alert(e.message)}}
 async function cancelJob(){if(confirm('Stop this check?')){await api('/api/cancel',{id:JOB});refresh(true)}}
 async function copySummary(){const r=await api('/api/summary?id='+JOB);try{await navigator.clipboard.writeText(r.text);toast('Summary copied')}catch(e){prompt('Copy this:',r.text)}}
@@ -2197,7 +2258,7 @@ async function exportAs(kind,full){const j=last;if(!j)return;toast('Preparing '+
  const idx=j.files.map((f,i)=>f.selected?i:-1).filter(i=>i>=0);
  const flagged=idx.filter(i=>{const f=j.files[i];return (f.thor||{}).status==='detected'||(f.clam||{}).state==='detected'||(f.defender||{}).state==='detected'||['vt','intelix','s1'].some(k=>(f[k]||{}).state==='detected')});
  const blocks=[];const add=h=>blocks.push(h);
- add(`<div style="display:flex;align-items:baseline;gap:12px;margin-bottom:12px"><span class="brand">MANTIS</span><span class="muted small">Scan report · generated ${new Date().toLocaleString()}</span></div>`+headHTML(j,true));
+ add(`<div style="display:flex;align-items:baseline;gap:12px;margin-bottom:12px"><span class="brand"><img class="logo lg-d" src="/static/logo-white.png" alt=""><img class="logo lg-l" src="/static/logo-dark.png" alt="">MANTIS</span><span class="muted small">Scan report · generated ${new Date().toLocaleString()}</span></div>`+headHTML(j,true));
  add(`<div class="xh">Detection</div><div class="pane" style="border-top:1px solid var(--bd);border-radius:6px">${detectionPane(j,true)}</div>`);
  if(!full){
   if(idx.length>1)add(`<div class="xh">Files</div><div class="pane" style="border-top:1px solid var(--bd);border-radius:6px"><div class="sec">${filesSummaryHTML(j,flagged)}</div></div>`+
@@ -2233,6 +2294,7 @@ async function exportAs(kind,full){const j=last;if(!j)return;toast('Preparing '+
  try{const r=await api('/api/export',{id:JOB,kind,data});toast('Saved to '+r.path)}catch(e){toast('Downloaded (could not save a copy: '+e.message+')')}}
 loadEng().catch(()=>{$('engsum').textContent='Thor engines: could not read the Thor folder'});
 if(location.hash.length>1)openJob(location.hash.slice(1));else loadHist();
+pollDocker();
 window.addEventListener('hashchange',()=>{const h=location.hash.slice(1);if(h&&h!==JOB)openJob(h)});
 </script></body></html>"""
 
